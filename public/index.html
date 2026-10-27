@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <meta name="color-scheme" content="light dark">
+  <title>Crawl Ledger: see which bots are taking your bandwidth</title>
+  <meta name="description" content="Drop in your server access logs and see which crawlers and scrapers are downloading your site, how many bytes each one took, and which block or rate-limit rules would stop them.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0b0b'/%3E%3Crect x='7' y='17' width='4' height='8' rx='1' fill='%23fff'/%3E%3Crect x='14' y='11' width='4' height='14' rx='1' fill='%23fff'/%3E%3Crect x='21' y='6' width='4' height='19' rx='1' fill='%23eb6834'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to results</a>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" class="bm-bg"/><rect x="7" y="17" width="4" height="8" rx="1" class="bm-bar"/><rect x="14" y="11" width="4" height="14" rx="1" class="bm-bar"/><rect x="21" y="6" width="4" height="19" rx="1" class="bm-hot"/></svg>
+        <span>Crawl Ledger</span>
+      </div>
+      <button id="themeBtn" class="ghost-btn" type="button" aria-label="Colour theme: auto">
+        <span aria-hidden="true" id="themeIcon">◐</span> <span id="themeLabel">Auto</span>
+      </button>
+    </div>
+  </header>
+
+  <section class="hero wrap">
+    <h1>Who is downloading your site?</h1>
+    <p class="lede">Crawl Ledger reads your web server's access log, groups every request by the bot or client that made it, and shows how much bandwidth each one took. Then it writes the robots.txt, nginx, Apache, Caddy or Cloudflare rules to block or slow down the ones you never agreed to feed.</p>
+    <p class="privacy"><span aria-hidden="true">🔒</span> Everything runs in this browser tab. Your log never leaves your device.</p>
+  </section>
+
+  <section class="wrap card source" aria-labelledby="srcTitle">
+    <div class="card-head">
+      <h2 id="srcTitle">1. Load a log</h2>
+      <p class="muted small">Apache or nginx combined format, or JSON lines (Caddy, Traefik, Cloudflare). Plain or <code>.gz</code>.</p>
+    </div>
+    <div class="tabs" role="tablist" aria-label="Log source">
+      <button role="tab" id="tab-sample" aria-selected="true" aria-controls="pane-sample">Sample site</button>
+      <button role="tab" id="tab-upload" aria-selected="false" aria-controls="pane-upload" tabindex="-1">Upload file</button>
+      <button role="tab" id="tab-paste" aria-selected="false" aria-controls="pane-paste" tabindex="-1">Paste lines</button>
+    </div>
+    <div class="pane" id="pane-sample" role="tabpanel" aria-labelledby="tab-sample">
+      <p>Two weeks of logs from <strong>Polyshelf</strong>, a fictional free 3D-model library on a small VPS. Model downloads are 3 to 200 MB each, so a single greedy scraper can cost more than every human visitor combined.</p>
+      <p class="muted small">Invented data: IPs come from reserved and documentation ranges, and the crawler behaviour is staged to show each feature. It does not describe how any real company's crawler behaves.</p>
+      <button class="btn" id="loadSample" type="button">Reload sample</button>
+    </div>
+    <div class="pane" id="pane-upload" role="tabpanel" aria-labelledby="tab-upload" hidden>
+      <label class="drop" id="drop">
+        <input type="file" id="fileInput" accept=".log,.txt,.gz,.json,.jsonl,text/plain,application/gzip">
+        <span class="drop-icon" aria-hidden="true">⇪</span>
+        <span><strong>Choose an access log</strong> or drop it here</span>
+        <span class="muted small">Usually <code>/var/log/nginx/access.log</code> or <code>/var/log/apache2/access.log</code>. Files of a few hundred MB are fine.</span>
+      </label>
+    </div>
+    <div class="pane" id="pane-paste" role="tabpanel" aria-labelledby="tab-paste" hidden>
+      <label for="pasteBox" class="small muted">Paste log lines (one request per line)</label>
+      <textarea id="pasteBox" rows="7" spellcheck="false" placeholder='203.0.113.9 - - [26/Oct/2026:10:15:32 +0000] "GET /models/teapot HTTP/1.1" 200 48211 "-" "Mozilla/5.0 (compatible; AhrefsBot/7.0; +http://ahrefs.com/robot/)"'></textarea>
+      <button class="btn" id="analyzePaste" type="button">Analyse pasted lines</button>
+    </div>
+    <details class="robots" id="robotsDetails">
+      <summary>Your robots.txt <span class="muted small">(optional, used to spot crawlers that ignore it)</span></summary>
+      <textarea id="robotsBox" rows="7" spellcheck="false" aria-label="robots.txt contents"></textarea>
+    </details>
+    <div class="progress" id="progress" hidden>
+      <div class="progress-bar"><span id="progressFill"></span></div>
+      <span id="progressText" class="small muted" aria-live="polite"></span>
+    </div>
+    <p id="parseStatus" class="small muted status-line" aria-live="polite"></p>
+  </section>
+
+  <main id="main" class="wrap results" hidden>
+    <section class="kpis" aria-label="Summary">
+      <div class="kpi"><span class="kpi-label">Bandwidth served</span><span class="kpi-value" id="kTotal"></span><span class="kpi-sub" id="kTotalSub"></span></div>
+      <div class="kpi"><span class="kpi-label">Went to bots and scripts</span><span class="kpi-value" id="kBots"></span><span class="kpi-sub" id="kBotsSub"></span></div>
+      <div class="kpi"><span class="kpi-label">Biggest single consumer</span><span class="kpi-value kpi-name" id="kTop"></span><span class="kpi-sub" id="kTopSub"></span></div>
+      <div class="kpi"><span class="kpi-label">Requests ignoring robots.txt</span><span class="kpi-value" id="kViol"></span><span class="kpi-sub" id="kViolSub"></span></div>
+    </section>
+
+    <section class="card" aria-labelledby="chartTitle">
+      <div class="card-head row">
+        <div>
+          <h2 id="chartTitle">2. Traffic per day, by who asked</h2>
+          <p class="muted small" id="chartSub">Hover or tab through the days for exact numbers.</p>
+        </div>
+        <div class="seg" role="group" aria-label="Measure">
+          <button type="button" data-metric="bytes" aria-pressed="true">Bandwidth</button>
+          <button type="button" data-metric="requests" aria-pressed="false">Requests</button>
+        </div>
+      </div>
+      <ul class="legend" id="legend"></ul>
+      <div class="chart" id="chart"></div>
+      <details class="table-view">
+        <summary>Show as table</summary>
+        <div class="table-scroll"><table class="data" id="chartTable"></table></div>
+      </details>
+    </section>
+
+    <section class="card" aria-labelledby="agentsTitle">
+      <div class="card-head row">
+        <div>
+          <h2 id="agentsTitle">3. Every client, ranked by bandwidth</h2>
+          <p class="muted small">Browsers are grouped as human visitors unless a network behaves like a scraper. Select a row for paths, networks and user agents.</p>
+        </div>
+        <button class="ghost-btn" type="button" id="exportCsv">Export CSV</button>
+      </div>
+      <div class="filters">
+        <div class="chips" id="catChips" role="group" aria-label="Filter by type"></div>
+        <input type="search" id="agentSearch" placeholder="Filter by name or network" aria-label="Filter clients">
+      </div>
+      <div class="table-scroll">
+        <table class="data agents" id="agentsTable">
+          <thead>
+            <tr>
+              <th scope="col" data-sort="name">Client</th>
+              <th scope="col" data-sort="cat" class="hide-sm">Type</th>
+              <th scope="col" data-sort="requests" class="num hide-sm">Requests</th>
+              <th scope="col" data-sort="bytes" class="num" aria-sort="descending">Bandwidth</th>
+              <th scope="col" data-sort="peakRpm" class="num hide-sm">Peak / min</th>
+              <th scope="col" data-sort="violations" class="hide-sm">robots.txt</th>
+              <th scope="col">Action</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="muted small" id="agentsFoot"></p>
+    </section>
+
+    <section class="card" aria-labelledby="rulesTitle">
+      <div class="card-head">
+        <h2 id="rulesTitle">4. Rules to apply</h2>
+        <p class="muted small">Pick a policy, adjust any client in the table above, and copy the config for your stack.</p>
+      </div>
+      <div class="rules-controls">
+        <div class="seg" role="group" aria-label="Policy" id="policySeg"></div>
+        <label class="rl-input">Rate limit
+          <input type="number" id="rateLimit" min="1" max="600" step="1" inputmode="numeric"> requests / minute
+        </label>
+      </div>
+      <p class="muted small" id="policyHint"></p>
+      <div class="savings" id="savings"></div>
+      <div class="tabs" role="tablist" aria-label="Config format" id="fmtTabs"></div>
+      <div class="code-wrap">
+        <div class="code-actions">
+          <button class="ghost-btn" type="button" id="copyBtn">Copy</button>
+          <button class="ghost-btn" type="button" id="dlBtn">Download</button>
+        </div>
+        <pre class="code" id="codeOut" tabindex="0" aria-label="Generated configuration"></pre>
+      </div>
+      <p class="muted small" id="fmtNote"></p>
+    </section>
+
+    <section class="card explain" aria-labelledby="howTitle">
+      <h2 id="howTitle">How it decides</h2>
+      <div class="cols">
+        <div>
+          <h3>Identifying clients</h3>
+          <p>Each request's user agent is matched against about 80 known crawlers, AI agents, SEO tools, link-preview fetchers and HTTP libraries. Anything else that calls itself a bot is listed by name. Browsers are grouped by network (/24 for IPv4, /48 for IPv6).</p>
+        </div>
+        <div>
+          <h3>Spotting scrapers in disguise</h3>
+          <p>A network that uses a normal browser user agent is flagged when it pulls far more data than typical visitors, skips the CSS, scripts and images a real browser loads, or requests pages faster than people click.</p>
+        </div>
+        <div>
+          <h3>Checking claims</h3>
+          <p>Googlebot, bingbot and GPTBot requests are checked against a built-in snapshot of their published IP ranges. Requests from outside those ranges are listed separately as unverified. robots.txt rules are applied the way crawlers should: longest match wins.</p>
+        </div>
+        <div>
+          <h3>What is simulated</h3>
+          <p>No server is involved. The IP-range check uses a static snapshot instead of live reverse-DNS lookups, savings assume the rules applied over the whole period, and the rate-limit estimate replays each client's per-minute request counts.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap foot small muted">
+    Crawl Ledger is a prototype. Test generated rules on a staging server first; a typo in a server config can take a site offline.
+  </footer>
+
+  <dialog id="detail" aria-labelledby="dTitle">
+    <div class="dlg">
+      <div class="dlg-head">
+        <div>
+          <h2 id="dTitle"></h2>
+          <p class="muted small" id="dSub"></p>
+        </div>
+        <button class="ghost-btn" type="button" id="dClose" aria-label="Close">✕</button>
+      </div>
+      <div class="dlg-body" id="dBody"></div>
+    </div>
+  </dialog>
+
+  <div class="tooltip" id="tooltip" role="tooltip" hidden></div>
+
+  <script src="js/analyzer.js"></script>
+  <script src="js/sample.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
