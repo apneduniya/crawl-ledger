@@ -117,4 +117,39 @@ test('log-supplied strings cannot break out of generated configs', () => {
   assert.ok(rules.nginx.includes('~*evilbot'));
 });
 
+test('snapshot round-trip keeps rules and savings, drops private detail', () => {
+  const r = CL.analyzeText(S.generate(), { robotsTxt: S.SAMPLE_ROBOTS });
+  const snap = CL.toSnapshot(r);
+  const json = JSON.stringify(snap);
+  assert.ok(json.length < 400000, 'snapshot is compact: ' + json.length);
+  assert.ok(CL.validateSnapshot(JSON.parse(json)));
+  // no individual IPs or human networks
+  const human = snap.agents.find(a => a.human);
+  assert.deepStrictEqual(human.nets, []);
+  assert.ok(!/"\d+\.\d+\.\d+\.[1-9]\d*"/.test(json), 'no single IPv4 addresses');
+  assert.ok(!snap.agents.some(a => a.paths.some(p => p[0].includes('?'))), 'query strings stripped');
+  const h = CL.fromSnapshot(JSON.parse(json));
+  for (const limit of [5, 30, 90]) {
+    for (const policy of Object.keys(CL.POLICIES)) {
+      const dec = res => new Map(res.agents.map(a => [a.key, CL.recommend(a, policy, { rateLimit: limit }).action]));
+      const d1 = dec(r), d2 = dec(h);
+      assert.deepStrictEqual([...d2], [...d1], policy + ' decisions at ' + limit);
+      const a = CL.buildRules(r, d1, { rateLimit: limit, robotsTxt: S.SAMPLE_ROBOTS });
+      const b = CL.buildRules(h, d2, { rateLimit: limit, robotsTxt: S.SAMPLE_ROBOTS });
+      for (const k of ['robots', 'nginx', 'apache', 'caddy', 'cloudflare']) assert.strictEqual(b[k], a[k], k);
+      assert.ok(Math.abs(a.savings.total - b.savings.total) <= a.savings.total * 1e-6 + 1, 'savings ' + policy + limit);
+    }
+  }
+});
+
+test('snapshot validation rejects bad input', () => {
+  const snap = CL.toSnapshot(CL.analyzeText(S.generate()));
+  const bad = [null, {}, Object.assign({}, snap, { v: 2 }), Object.assign({}, snap, { agents: [] }),
+    Object.assign({}, snap, { agents: [Object.assign({}, snap.agents[0], { token: 'x"; drop' })] }),
+    Object.assign({}, snap, { agents: [Object.assign({}, snap.agents[0], { prefixes: ['evil'] })] }),
+    Object.assign({}, snap, { agents: [Object.assign({}, snap.agents[0], { cat: 'nope' })] }),
+    Object.assign({}, snap, { days: ['yesterday'] })];
+  for (const b of bad) assert.throws(() => CL.validateSnapshot(b), /invalid report/);
+});
+
 console.log(`\n${passed} tests passed`);

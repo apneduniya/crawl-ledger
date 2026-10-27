@@ -644,8 +644,114 @@
     return (x * 100).toFixed(x < 0.1 ? 1 : 0) + '%';
   }
 
+  // ---------------------------------------------------------------------------
+  // Snapshots: the compact, shareable form of a result. Never contains raw log lines,
+  // individual IPs, query strings or human visitors' networks. Per-minute activity is kept
+  // as a histogram (requests-per-minute -> bytes), which is all the rate-limit maths needs.
+  // ---------------------------------------------------------------------------
+  const SNAPSHOT_VERSION = 1;
+  const PREFIX_RE = /^[0-9a-f.:]+\/(24|48)$/i;
+  const SNAP_PATHS = 25, SNAP_PREFIXES = 200, SNAP_AGENTS = 300;
+
+  function toSnapshot(result) {
+    const agents = result.agents.slice(0, SNAP_AGENTS).map(a => {
+      const paths = new Map();
+      for (const [p, v] of a.paths) {
+        const k = p.replace(/[?#].*$/, '') || '/';
+        const t = paths.get(k);
+        if (t) { t.n += v.n; t.b += v.b; } else paths.set(k, { n: v.n, b: v.b });
+      }
+      const topPaths = Array.from(paths.entries()).sort((x, y) => y[1].b - x[1].b || y[1].n - x[1].n).slice(0, SNAP_PATHS);
+      if (paths.has('/robots.txt') && !topPaths.some(e => e[0] === '/robots.txt')) topPaths.push(['/robots.txt', paths.get('/robots.txt')]);
+      const nets = new Map();
+      if (!a.human) for (const [ip, v] of a.ips) bump2(nets, prefixOf(ip), v);
+      const hist = new Map();
+      for (const v of a.minutes.values()) if (v.n >= 2) bump2(hist, v.n, { n: 1, b: v.b });
+      return {
+        key: a.key, name: a.name, cat: a.cat, op: a.op, token: a.token, robots: a.robots, verified: a.verified,
+        noUa: a.noUa, ipRule: a.ipRule, human: a.human,
+        requests: a.requests, bytes: a.bytes, largeReq: a.largeReq, largeBytes: a.largeBytes,
+        assetReq: a.assetReq, htmlReq: a.htmlReq, robotsFetches: a.robotsFetches, status: a.status,
+        ipCount: a.ips.size, prefixCount: a.prefixCount || 0, peakRpm: a.peakRpm, share: a.share,
+        violations: a.violations || 0, violationBytes: a.violationBytes || 0, flagReasons: a.flagReasons || null,
+        first: a.first, last: a.last, uas: Array.from(a.uas),
+        prefixes: a.human ? [] : a.prefixes.filter(p => PREFIX_RE.test(p)).slice(0, SNAP_PREFIXES),
+        nets: Array.from(nets.entries()).filter(e => PREFIX_RE.test(e[0])).sort((x, y) => y[1].b - x[1].b).slice(0, 25).map(([k, v]) => [k, v.n, v.b]),
+        paths: topPaths.map(([k, v]) => [k, v.n, v.b]),
+        days: Array.from(a.days.entries()).map(([k, v]) => [k, v.n, v.b]),
+        rpm: Array.from(hist.entries()).map(([n, v]) => [n, v.n, v.b]),
+      };
+    });
+    const st = result.stats;
+    return {
+      v: SNAPSHOT_VERSION,
+      stats: { lines: st.lines, parsed: st.parsed, skipped: st.skipped, formats: st.formats },
+      days: result.days, totalBytes: result.totalBytes, totalReq: result.totalReq, humanP95: result.humanP95,
+      firstDay: result.firstDay, lastDay: result.lastDay, robotsGiven: !!result.robotsGiven, agents,
+    };
+  }
+  function bump2(map, k, v) {
+    const t = map.get(k);
+    if (t) { t.n += v.n; t.b += v.b; } else map.set(k, { n: v.n, b: v.b });
+  }
+
+  // Rebuild a result-shaped object from a snapshot so the UI and rule builder work unchanged.
+  function fromSnapshot(s) {
+    const tri = rows => new Map((rows || []).map(([k, n, b]) => [k, { n, b }]));
+    const agents = s.agents.map(a => {
+      const minutes = new Map();
+      for (const [perMin, count, b] of a.rpm || []) minutes.set('rpm:' + perMin, { n: perMin, b, count });
+      return Object.assign({}, a, {
+        paths: tri(a.paths), days: tri(a.days), nets: tri(a.nets), minutes,
+        ips: new Map(), uas: new Set(a.uas || []), prefixes: a.prefixes || [],
+      });
+    });
+    return {
+      stats: Object.assign({ skippedSamples: [] }, s.stats), agents, days: s.days || [],
+      totalBytes: s.totalBytes, totalReq: s.totalReq, humanP95: s.humanP95,
+      firstDay: s.firstDay, lastDay: s.lastDay, robotsGiven: !!s.robotsGiven, fromSnapshot: true,
+    };
+  }
+
+  // Structural check for snapshots arriving over the network. Throws with a readable message.
+  function validateSnapshot(s) {
+    const fail = m => { throw new Error('invalid report: ' + m); };
+    const num = (v, m) => { if (typeof v !== 'number' || !isFinite(v) || v < 0) fail(m); };
+    const str = (v, max, m) => { if (typeof v !== 'string' || v.length > max) fail(m); };
+    const rows = (v, m, keyType) => {
+      if (!Array.isArray(v) || v.length > 2000) fail(m);
+      for (const r of v) {
+        if (!Array.isArray(r) || r.length !== 3 || typeof r[0] !== keyType || (keyType === 'string' && r[0].length > 400)) fail(m);
+        num(r[1], m); num(r[2], m);
+      }
+    };
+    if (!s || typeof s !== 'object' || s.v !== SNAPSHOT_VERSION) fail('unknown snapshot version');
+    if (!Array.isArray(s.days) || s.days.length > 400 || s.days.some(d => !/^\d{4}-\d{2}-\d{2}$/.test(d))) fail('days');
+    num(s.totalBytes, 'totalBytes'); num(s.totalReq, 'totalReq'); num(s.humanP95, 'humanP95');
+    if (!s.stats || typeof s.stats !== 'object') fail('stats');
+    num(s.stats.parsed, 'stats.parsed');
+    if (!Array.isArray(s.agents) || !s.agents.length || s.agents.length > SNAP_AGENTS) fail('agents');
+    const keys = new Set();
+    for (const a of s.agents) {
+      if (!a || typeof a !== 'object') fail('agent');
+      str(a.key, 200, 'agent.key'); str(a.name, 200, 'agent.name'); str(a.op || '', 200, 'agent.op');
+      if (keys.has(a.key)) fail('duplicate agent key'); keys.add(a.key);
+      if (!CAT_BY_ID[a.cat]) fail('agent.cat');
+      if (a.token !== null && a.token !== undefined && !/^[A-Za-z0-9._\/-]{0,80}$/.test(a.token)) fail('agent.token');
+      if (a.robots !== null && a.robots !== undefined && !/^[A-Za-z0-9._\/-]{0,80}$/.test(a.robots)) fail('agent.robots');
+      for (const k of ['requests', 'bytes', 'peakRpm', 'share', 'violations', 'violationBytes', 'robotsFetches', 'largeReq', 'ipCount', 'prefixCount']) num(a[k] || 0, 'agent.' + k);
+      if (!Array.isArray(a.prefixes) || a.prefixes.length > SNAP_PREFIXES || a.prefixes.some(p => typeof p !== 'string' || !PREFIX_RE.test(p))) fail('agent.prefixes');
+      if (!Array.isArray(a.uas) || a.uas.length > 4 || a.uas.some(u => typeof u !== 'string' || u.length > 300)) fail('agent.uas');
+      if (a.flagReasons && (!Array.isArray(a.flagReasons) || a.flagReasons.length > 8 || a.flagReasons.some(r => typeof r !== 'string' || r.length > 200))) fail('agent.flagReasons');
+      if (!a.status || typeof a.status !== 'object') fail('agent.status');
+      rows(a.paths, 'agent.paths', 'string'); rows(a.days, 'agent.days', 'string'); rows(a.nets || [], 'agent.nets', 'string'); rows(a.rpm || [], 'agent.rpm', 'number');
+    }
+    return true;
+  }
+
   const api = {
     CATEGORIES, CAT_BY_ID, SIGNATURES, POLICIES,
+    toSnapshot, fromSnapshot, validateSnapshot,
     parseLine, parseClf, parseJson, classify, prefixOf, inCidr,
     parseRobots, rulesFor, isAllowed,
     createAnalyzer, applyRobots, dailyByCategory, recommend, buildRules, estimateSavings,

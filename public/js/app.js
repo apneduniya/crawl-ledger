@@ -12,7 +12,9 @@
     metric: 'bytes', policy: 'balanced', rateLimit: 30,
     overrides: new Map(), decisions: new Map(), suggestions: new Map(),
     sort: { key: 'bytes', dir: -1 }, catFilter: null, search: '', fmt: 'nginx', rules: null,
+    shared: null, // { id, created, updated, settings } when viewing a saved report
   };
+  const robotsText = () => state.shared ? state.shared.settings.robotsTxt : $('#robotsBox').value;
 
   // ---------- small DOM helpers ----------
   function el(tag, attrs, ...kids) {
@@ -99,7 +101,7 @@
       progress(end / lines.length, `${label}: ${fmtInt(end)} of ${fmtInt(lines.length)} lines`);
       await nextFrame();
     }
-    return an.finish({ robotsTxt: $('#robotsBox').value });
+    return an.finish({ robotsTxt: robotsText() });
   }
 
   let busy = false;
@@ -151,7 +153,7 @@
       }
       if (rest) an.addLine(rest);
       if (!an.stats.parsed) throw new Error(`none of the ${fmtInt(an.stats.lines)} lines looked like an access log. ${an.stats.skippedSamples[0] ? 'First line: ' + an.stats.skippedSamples[0] : ''}`);
-      show(an.finish({ robotsTxt: $('#robotsBox').value }));
+      show(an.finish({ robotsTxt: robotsText() }));
     });
   }
 
@@ -185,15 +187,22 @@
   });
 
   // ---------- core state updates ----------
-  function show(result) {
+  function show(result, settings) {
     state.result = result;
     state.overrides.clear();
     state.catFilter = null; state.search = ''; $('#agentSearch').value = '';
     state.rateLimit = Math.max(10, Math.min(120, Math.ceil(result.humanP95 * 2)));
+    if (settings) {
+      state.policy = settings.policy; state.rateLimit = settings.rateLimit;
+      for (const [k, v] of Object.entries(settings.overrides || {})) state.overrides.set(k, v);
+      document.querySelectorAll('#policySeg button').forEach(b => b.setAttribute('aria-pressed', b.dataset.policy === state.policy));
+    }
     $('#rateLimit').value = state.rateLimit;
+    $('#shareResult').hidden = true; $('#shareStatus').textContent = '';
     const st = result.stats;
     const fmt = st.formats.json && st.formats.clf ? 'mixed formats' : st.formats.json ? 'JSON lines' : 'combined log format';
-    const src = state.source === 'sample' ? 'Sample: Polyshelf (fictional)' : state.source === 'file' ? state.fileName : 'Pasted lines';
+    const src = { sample: 'Sample: Polyshelf (fictional)', file: state.fileName, paste: 'Pasted lines', api: 'Sent through the API' }[state.source] || 'Log';
+    if (!state.shared) $('#shareName').value = state.source === 'sample' ? 'Polyshelf sample audit' : state.source === 'file' ? state.fileName.replace(/\.(log|txt|gz|jsonl?)+$/i, '') : '';
     $('#parseStatus').textContent = `${src} · ${fmtInt(st.parsed)} requests read${st.skipped ? `, ${fmtInt(st.skipped)} lines skipped` : ''} · ${result.firstDay === result.lastDay ? fmtDay(result.firstDay) : fmtDay(result.firstDay) + ' to ' + fmtDay(result.lastDay) + ' ' + result.lastDay.slice(0, 4)} · ${fmt}`;
     $('#main').hidden = false;
     recompute();
@@ -226,7 +235,7 @@
     $('#kTopSub').textContent = top ? `${fmtBytes(top.bytes)}, ${pct(top.share)} of all bandwidth${human && top.bytes > human.bytes ? ` · ${(top.bytes / Math.max(1, human.bytes)).toFixed(1)}× all humans` : ''}` : 'No bot traffic found';
     if (!r.robotsGiven) {
       $('#kViol').textContent = '–';
-      $('#kViolSub').textContent = 'Add your robots.txt above to check this';
+      $('#kViolSub').textContent = state.shared ? 'No robots.txt was saved with this report' : 'Add your robots.txt above to check this';
     } else {
       const v = bots.filter(a => a.violations > 0);
       $('#kViol').textContent = fmtInt(v.reduce((s, a) => s + a.violations, 0));
@@ -428,7 +437,7 @@
       const tr = el('tr', { onclick: () => openDetail(a) },
         el('td', null, el('div', { class: 'agent-name' }, el('span', { class: 'sw', style: `background:${cat.color}`, title: cat.label }),
           el('div', null, el('button', { type: 'button', text: a.name, onclick: e => { e.stopPropagation(); openDetail(a); } }),
-            el('span', { class: 'agent-op', text: a.human ? `${fmtInt(a.prefixCount || 0)} networks, ${fmtInt(a.ips.size)} IPs` : a.op }), badges.length ? el('div', { style: 'display:flex;gap:4px;flex-wrap:wrap;margin-top:3px' }, badges) : null))),
+            el('span', { class: 'agent-op', text: a.human ? `${fmtInt(a.prefixCount || 0)} networks, ${fmtInt(a.ipCount !== undefined ? a.ipCount : a.ips.size)} IPs` : a.op }), badges.length ? el('div', { style: 'display:flex;gap:4px;flex-wrap:wrap;margin-top:3px' }, badges) : null))),
         el('td', { class: 'hide-sm small', text: cat.label }),
         el('td', { class: 'num hide-sm', text: fmtInt(a.requests) }),
         el('td', { class: 'num bwcell' },
@@ -468,8 +477,13 @@
     const sug = state.suggestions.get(a.key);
     $('#dTitle').textContent = a.name;
     $('#dSub').textContent = `${a.op} · ${cat.label}${a.first ? ` · seen ${a.first.replace('T', ' ')} to ${a.last.replace('T', ' ')}` : ''}`;
-    const nets = new Map();
-    for (const [ip, v] of a.ips) { const p = CL.prefixOf(ip); const t = nets.get(p) || { n: 0, b: 0 }; t.n += v.n; t.b += v.b; nets.set(p, t); }
+    let nets = a.nets;
+    if (!nets) {
+      nets = new Map();
+      for (const [ip, v] of a.ips) { const p = CL.prefixOf(ip); const t = nets.get(p) || { n: 0, b: 0 }; t.n += v.n; t.b += v.b; nets.set(p, t); }
+    }
+    const netsBlock = nets.size ? el('div', { class: 'table-scroll' }, topTable(nets, 8, 'Network'))
+      : el('p', { class: 'small muted', text: a.human ? 'Visitor networks are not kept in saved reports.' : 'No network data.' });
     const stat = (v, l) => el('div', { class: 'stat' }, el('b', { text: v }), el('span', { text: l }));
     const chartBox = el('div', { class: 'chart' });
     const body = [
@@ -482,8 +496,8 @@
       el('ul', { class: 'why' }, sug.why.map(w => el('li', { text: w[0].toUpperCase() + w.slice(1) }))),
       el('h3', { text: 'Bandwidth per day' }), chartBox,
       el('div', { class: 'two' },
-        el('div', null, el('h3', { text: 'Top paths' }), el('div', { class: 'table-scroll' }, topTable(a.paths, 8, 'Path'))),
-        el('div', null, el('h3', { text: a.human ? 'Busiest networks' : 'Networks' }), el('div', { class: 'table-scroll' }, topTable(nets, 8, 'Network')))),
+        el('div', null, el('h3', { text: 'Top paths' }), el('div', { class: 'table-scroll' }, a.paths.size ? topTable(a.paths, 8, 'Path') : el('p', { class: 'small muted', text: 'No paths recorded.' }))),
+        el('div', null, el('h3', { text: a.human ? 'Busiest networks' : 'Networks' }), netsBlock)),
       el('h3', { text: 'Status codes' }),
       el('p', { class: 'small', text: Object.entries(a.status).filter(([, v]) => v).map(([k, v]) => `${k}: ${fmtInt(v)}`).join(' · ') || '–' }),
       el('h3', { text: a.uas.size > 1 ? 'User agents seen' : 'User agent' }),
@@ -527,7 +541,7 @@
   function renderRules() {
     const r = state.result;
     $('#policyHint').textContent = CL.POLICIES[state.policy].hint + ` Suggested rate limit is twice the busiest 5% of human networks (${fmtInt(r.humanP95)} req/min).`;
-    state.rules = CL.buildRules(r, state.decisions, { rateLimit: state.rateLimit, robotsTxt: $('#robotsBox').value });
+    state.rules = CL.buildRules(r, state.decisions, { rateLimit: state.rateLimit, robotsTxt: robotsText() });
     const sv = state.rules.savings, c = state.rules.counts;
     $('#savings').replaceChildren(
       el('span', { class: 'big', text: fmtBytes(sv.total) }),
@@ -560,6 +574,131 @@
     setTimeout(() => { btn.textContent = 'Copy'; }, 1800);
   });
 
+  // ---------- saving and sharing ----------
+  // Edit tokens live only in this browser's localStorage, keyed by report id.
+  const MINE_KEY = 'cl-reports';
+  function readMine() { try { return JSON.parse(localStorage.getItem(MINE_KEY) || '{}') || {}; } catch (e) { return {}; } }
+  function writeMine(m) { try { localStorage.setItem(MINE_KEY, JSON.stringify(m)); } catch (e) { /* storage blocked */ } }
+  function renderMine() {
+    const mine = Object.entries(readMine()).sort((a, b) => (b[1].created || '').localeCompare(a[1].created || ''));
+    $('#myReports').hidden = !mine.length;
+    $('#myReportsList').replaceChildren(...mine.slice(0, 10).map(([id, r]) => el('li', null,
+      el('a', { href: '/r/' + id, text: r.title || id }), ' ',
+      el('span', { text: r.created ? '· saved ' + new Date(r.created).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '' }))));
+  }
+
+  function currentSettings() {
+    return {
+      policy: state.policy, rateLimit: state.rateLimit, robotsTxt: robotsText(),
+      overrides: Object.fromEntries(state.overrides), source: state.source,
+    };
+  }
+
+  async function api(method, url, body, token) {
+    const headers = { 'content-type': 'application/json' };
+    if (token) headers.authorization = 'Bearer ' + token;
+    let res;
+    try { res = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined }); }
+    catch (e) { throw new Error('Could not reach the server. Check your connection and try again.'); }
+    let data = null;
+    try { data = await res.json(); } catch (e) { /* non-JSON error page */ }
+    if (!res.ok) throw new Error((data && data.error) || `Server returned ${res.status}.`);
+    return data;
+  }
+  function setStatus(node, text, kind) { node.textContent = text; node.className = 'small status-line' + (kind ? ' ' + kind : ''); }
+
+  $('#shareForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    if (!state.result || state.shared) return;
+    const btn = $('#shareBtn'), status = $('#shareStatus');
+    const title = $('#shareName').value.trim();
+    if (title.length > 80) { setStatus(status, 'Keep the title to 80 characters.', 'err'); return; }
+    btn.disabled = true; setStatus(status, 'Saving…');
+    try {
+      const snapshot = CL.toSnapshot(state.result);
+      const data = await api('POST', '/api/reports', { snapshot, settings: Object.assign(currentSettings(), { title }) });
+      const mine = readMine();
+      mine[data.id] = { token: data.editToken, title: title || 'Untitled crawler report', created: data.created };
+      writeMine(mine);
+      $('#shareUrl').value = data.url; $('#shareOpen').href = '/r/' + data.id;
+      $('#shareResult').hidden = false;
+      setStatus(status, 'Saved. Anyone with this link can view the report; only this browser can change or delete it.', 'ok');
+      renderMine();
+    } catch (err) { setStatus(status, err.message, 'err'); }
+    finally { btn.disabled = false; }
+  });
+  async function copyText(text, btn) {
+    const old = btn.textContent;
+    try { await navigator.clipboard.writeText(text); btn.textContent = 'Copied'; }
+    catch (e) { btn.textContent = 'Copy failed, select the link'; }
+    setTimeout(() => { btn.textContent = old; }, 1600);
+  }
+  $('#shareCopy').addEventListener('click', e => copyText($('#shareUrl').value, e.currentTarget));
+  $('#copyLinkBtn').addEventListener('click', e => copyText(location.href, e.currentTarget));
+
+  // ---------- shared report view ----------
+  function sharedMeta() {
+    const sh = state.shared, r = state.result;
+    const d = iso => new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+    const period = r.firstDay === r.lastDay ? fmtDay(r.firstDay) : `${fmtDay(r.firstDay)} to ${fmtDay(r.lastDay)} ${r.lastDay.slice(0, 4)}`;
+    $('#sharedMeta').textContent = `Logs from ${period} · saved ${d(sh.created)}${sh.updated !== sh.created ? ', updated ' + d(sh.updated) : ''} · ${CL.POLICIES[sh.settings.policy].label} policy at ${sh.settings.rateLimit}/min`;
+  }
+  function openShared(payload) {
+    $('#hero').hidden = true; $('#sourceCard').hidden = true; $('#shareCard').hidden = true;
+    if (!payload.report) {
+      $('#sharedMissing').hidden = false;
+      if (payload.failed) {
+        $('#missingTitle').textContent = 'This report could not be loaded';
+        $('#missingText').textContent = 'Storage did not respond. Reload the page in a minute.';
+      }
+      return;
+    }
+    const rep = payload.report;
+    state.shared = { id: rep.id, created: rep.created, updated: rep.updated, settings: rep.settings };
+    state.source = rep.settings.source;
+    let result;
+    try { CL.validateSnapshot(rep.snapshot); result = CL.fromSnapshot(rep.snapshot); } catch (err) {
+      $('#sharedMissing').hidden = false; $('#missingTitle').textContent = 'This report is damaged';
+      $('#missingText').textContent = err.message;
+      return;
+    }
+    $('#sharedBanner').hidden = false;
+    $('#sharedTitle').textContent = rep.settings.title;
+    show(result, rep.settings);
+    sharedMeta();
+    $('#ownerActions').hidden = !readMine()[rep.id];
+  }
+  $('#saveChangesBtn').addEventListener('click', async e => {
+    const mine = readMine()[state.shared.id], btn = e.currentTarget, status = $('#sharedStatus');
+    if (!mine) return;
+    btn.disabled = true; setStatus(status, 'Saving…');
+    try {
+      const s = currentSettings();
+      const data = await api('PUT', '/api/reports/' + state.shared.id, { policy: s.policy, rateLimit: s.rateLimit, overrides: s.overrides }, mine.token);
+      state.shared.settings = data.settings; state.shared.updated = data.updated; sharedMeta();
+      setStatus(status, 'Saved. Everyone opening the link now sees these rules.', 'ok');
+    } catch (err) { setStatus(status, err.message, 'err'); }
+    finally { btn.disabled = false; }
+  });
+  $('#deleteBtn').addEventListener('click', async e => {
+    const mine = readMine()[state.shared.id], btn = e.currentTarget, status = $('#sharedStatus');
+    if (!mine || !confirm('Delete this report for everyone? The link will stop working.')) return;
+    btn.disabled = true; setStatus(status, 'Deleting…');
+    try {
+      await api('DELETE', '/api/reports/' + state.shared.id, null, mine.token);
+      const m = readMine(); delete m[state.shared.id]; writeMine(m);
+      location.href = '/';
+    } catch (err) { setStatus(status, err.message, 'err'); btn.disabled = false; }
+  });
+
   // ---------- go ----------
-  loadSample();
+  const embedded = document.getElementById('report-data');
+  if (embedded) {
+    let payload;
+    try { payload = JSON.parse(embedded.textContent); } catch (e) { payload = { failed: true }; }
+    openShared(payload);
+  } else {
+    renderMine();
+    loadSample();
+  }
 })();

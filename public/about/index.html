@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <meta name="color-scheme" content="light dark">
+  <title>How Crawl Ledger works, and its API</title>
+  <meta name="description" content="How Crawl Ledger classifies crawlers, what saved reports contain, and how to send logs from a server with curl.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0b0b'/%3E%3Crect x='7' y='17' width='4' height='8' rx='1' fill='%23fff'/%3E%3Crect x='14' y='11' width='4' height='14' rx='1' fill='%23fff'/%3E%3Crect x='21' y='6' width='4' height='19' rx='1' fill='%23eb6834'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css">
+  <script>try { var t = localStorage.getItem('cl-theme'); if (t && t !== 'auto') document.documentElement.setAttribute('data-theme', t); } catch (e) {}</script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" href="/">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" class="bm-bg"/><rect x="7" y="17" width="4" height="8" rx="1" class="bm-bar"/><rect x="14" y="11" width="4" height="14" rx="1" class="bm-bar"/><rect x="21" y="6" width="4" height="19" rx="1" class="bm-hot"/></svg>
+        <span>Crawl Ledger</span>
+      </a>
+      <nav class="topnav">
+        <a href="/">Analyse</a>
+        <a href="/about/" aria-current="page">How it works &amp; API</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <article class="card prose" style="margin-top:24px">
+      <p class="eyebrow">About</p>
+      <h1>A bandwidth ledger for small sites</h1>
+      <p>Small content sites (model libraries, wikis, photo archives, hobby forums) often find out about aggressive crawlers only when the hosting bill arrives. One public report described a single crawler pulling well over 100 GB of 3D models from a small community site. Crawl Ledger turns the access log you already have into a ranked list of who took what, and writes the rules to stop the ones you never agreed to feed.</p>
+
+      <h2>Three ways to use it</h2>
+      <ol>
+        <li><strong>In the browser.</strong> Open <a href="/">the analyser</a> and drop in <code>access.log</code> (plain or <code>.gz</code>). Parsing happens in the tab, so files of a few hundred MB are fine and nothing is uploaded.</li>
+        <li><strong>Save and share.</strong> When the audit looks right, save it to get a private link like <code>/r/Ab3dEf7hJk</code> for your host, your team or a forum thread. The browser that saved it keeps an edit token, so it can update the chosen rules or delete the report later.</li>
+        <li><strong>From the server, with curl.</strong> Send a log straight from the machine that wrote it, as shown below.</li>
+      </ol>
+
+      <h2>API</h2>
+      <p>Send a log and read a summary in the terminal:</p>
+      <pre>curl --data-binary @/var/log/nginx/access.log \
+  "https://crawl-ledger.boogles.dev/api/analyze?format=text"</pre>
+      <p>Get JSON plus a shareable report (gzip is detected automatically):</p>
+      <pre>gzip -c access.log | curl --data-binary @- \
+  "https://crawl-ledger.boogles.dev/api/analyze?save=1&amp;title=October&amp;policy=no-ai"</pre>
+      <table>
+        <thead><tr><th>Route</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>POST /api/analyze</code></td><td>Body: raw log, up to 32 MB (gzip or plain, at most 150,000 lines). Query: <code>policy</code> = <code>balanced</code> | <code>no-ai</code> | <code>bandwidth</code>, <code>rate</code> (1 to 600 requests/min), <code>save=1</code>, <code>title</code>, <code>format</code> = <code>json</code> | <code>text</code>. Returns totals, ranked clients with suggested actions and reasons, estimated savings, and robots.txt, nginx, Apache, Caddy and Cloudflare rules.</td></tr>
+          <tr><td><code>POST /api/reports</code></td><td>Saves a snapshot built by the browser. Returns <code>{ id, url, editToken }</code>.</td></tr>
+          <tr><td><code>GET /api/reports/:id</code></td><td>The saved report as JSON.</td></tr>
+          <tr><td><code>PUT /api/reports/:id</code></td><td>With <code>Authorization: Bearer &lt;editToken&gt;</code>: change <code>title</code>, <code>policy</code>, <code>rateLimit</code> or per-client <code>overrides</code>.</td></tr>
+          <tr><td><code>DELETE /api/reports/:id</code></td><td>With the edit token: deletes the report.</td></tr>
+          <tr><td><code>GET /r/:id</code></td><td>The dashboard for a saved report.</td></tr>
+        </tbody>
+      </table>
+      <p>For bigger logs, send the most recent part (<code>tail -n 100000 access.log</code>) or use the browser, which has no size limit.</p>
+
+      <h2>What a saved report contains</h2>
+      <p>Only aggregates: per-client request and byte totals, daily totals, up to 25 top paths with query strings removed, the network ranges (/24 or /48) of bots so the IP rules still work, a histogram of requests per minute for the rate-limit maths, up to four user-agent strings per client, and your policy choices and robots.txt. It never contains raw log lines, individual IP addresses, or the networks of human visitors. Logs sent to <code>/api/analyze</code> are processed in memory and discarded. Reports expire after 180 days.</p>
+
+      <h2>How clients are classified</h2>
+      <ul>
+        <li>User agents are matched against about 80 known crawlers, AI agents, SEO tools, link-preview fetchers and HTTP libraries. Any other self-declared bot is listed by name.</li>
+        <li>Googlebot, bingbot and GPTBot claims are checked against a built-in snapshot of their published IP ranges. Requests from outside those ranges are listed separately as unverified.</li>
+        <li>Browser traffic is grouped per network. A network is flagged as a disguised scraper when it pulls far more than typical visitors, skips the CSS, scripts and images a browser loads, or requests pages faster than people click.</li>
+        <li>If you paste your robots.txt, every bot's requests are checked against it using longest-match rules.</li>
+      </ul>
+
+      <h2>Limits and what is approximate</h2>
+      <ul>
+        <li>The IP-range check uses a static snapshot, not live reverse-DNS lookups.</li>
+        <li>Savings assume the rules applied for the whole period in the log. Rate-limit savings replay each client's per-minute request counts.</li>
+        <li>Generated configs are a starting point. Test them on staging first, because a typo in a server config can take a site offline.</li>
+      </ul>
+    </article>
+  </main>
+  <footer class="wrap foot small muted">Crawl Ledger. No accounts, no trackers.</footer>
+</body>
+</html>

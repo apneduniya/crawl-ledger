@@ -1,7 +1,7 @@
 {
   "name": "Crawl Ledger",
   "slug": "crawl-ledger",
-  "tagline": "See which bots and scrapers are taking your bandwidth, and get rules to stop them.",
+  "tagline": "See which bots and scrapers are taking your bandwidth, get rules to stop them, and share the audit.",
   "d1": false,
-  "kv": false
+  "kv": true
 }
